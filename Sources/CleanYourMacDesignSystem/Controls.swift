@@ -267,11 +267,12 @@ public struct ToolIcon: View {
 /// One destination in the sidebar: an icon tile and a name on a pill that fills when selected.
 /// With a tone the tile keeps its color when selected, and the pill marks the selection.
 public struct SidebarItem: View {
-    private let title: String, symbol: String, selected: Bool, tone: IconTone?
+    private let title: String, symbol: String, selected: Bool, tone: IconTone?, detail: String?
     private let action: () -> Void
     @State private var hovered = false
-    public init(_ title: String, symbol: String, selected: Bool, tone: IconTone? = nil, action: @escaping () -> Void) {
-        self.title = title; self.symbol = symbol; self.selected = selected; self.tone = tone; self.action = action
+    /// `detail` is a short figure at the end of the row, such as the number of items found.
+    public init(_ title: String, symbol: String, selected: Bool, tone: IconTone? = nil, detail: String? = nil, action: @escaping () -> Void) {
+        self.title = title; self.symbol = symbol; self.selected = selected; self.tone = tone; self.detail = detail; self.action = action
     }
     @ViewBuilder private var tile: some View {
         if let tone {
@@ -294,6 +295,10 @@ public struct SidebarItem: View {
                 tile
                 Text(title).font(TypeStyle.label).foregroundStyle(Palette.ink).lineLimit(1)
                 Spacer(minLength: 0)
+                if let detail {
+                    Text(detail).font(TypeStyle.caption.monospacedDigit()).foregroundStyle(Palette.muted).lineLimit(1)
+                        .padding(.trailing, Space.xs).accessibilityLabel("\(detail) items")
+                }
             }
             .padding(.horizontal, Space.xs + Space.xxs).frame(height: Layout.sidebarRow)
             .background(selected || hovered ? highlight : .clear,
@@ -364,6 +369,91 @@ public struct PillSegments<Value: Hashable>: View {
         .padding(Space.xxs)
         .background(Palette.track, in: Capsule())
         .animation(Motion.press, value: selection)
+    }
+}
+
+/// A round button that shows only a symbol, for compact toolbar actions such as Back.
+/// `label` is its tooltip and its VoiceOver name; `reason` says on hover why it is disabled.
+public struct IconButton: View {
+    private let symbol: String, label: String, disabled: Bool, reason: String?
+    private let action: () -> Void
+    public init(_ symbol: String, label: String, disabled: Bool = false, reason: String? = nil, action: @escaping () -> Void) {
+        self.symbol = symbol; self.label = label; self.disabled = disabled; self.reason = reason; self.action = action
+    }
+    public var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(TypeStyle.label).foregroundStyle(Palette.accentSymbol)
+                .frame(width: Layout.chipHeight, height: Layout.chipHeight)
+                .background(Palette.surface, in: Circle())
+                .overlay(Circle().strokeBorder(Palette.border, lineWidth: Stroke.hairline))
+                .opacity(disabled ? Opacity.disabled : 1)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain).help(label).accessibilityLabel(label)
+        .disabled(disabled, because: reason)
+    }
+}
+
+/// The path to the open folder: each parent is a button, and the last name is where you are.
+/// A long path scrolls sideways and keeps its end, the current folder, in view.
+public struct Breadcrumbs: View {
+    private let titles: [String], disabled: Bool
+    private let select: (Int) -> Void
+    /// `select` receives the index of the parent that was clicked.
+    public init(_ titles: [String], disabled: Bool = false, select: @escaping (Int) -> Void) {
+        self.titles = titles; self.disabled = disabled; self.select = select
+    }
+    public var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: Space.xs) {
+                ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
+                    if index > 0 {
+                        Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold)).foregroundStyle(Palette.muted)
+                            .accessibilityHidden(true)
+                    }
+                    if index == titles.count - 1 {
+                        Text(title).font(TypeStyle.label).foregroundStyle(Palette.ink).lineLimit(1)
+                            .accessibilityLabel("Current folder: \(title)")
+                    } else {
+                        Button { select(index) } label: {
+                            Text(title).font(TypeStyle.label).foregroundStyle(Palette.accentText).lineLimit(1)
+                                .opacity(disabled ? Opacity.disabled : 1).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).disabled(disabled).help("Go to \(title)").accessibilityLabel("Go to \(title)")
+                    }
+                }
+            }
+            .frame(height: Layout.chipHeight)
+        }
+        .defaultScrollAnchor(.trailing)
+    }
+}
+
+/// A short message that floats over the page after an action, with its follow-up actions
+/// such as Undo. It says what happened; it does not ask a question.
+public struct NoticeBar: View {
+    public struct Action: Identifiable {
+        public let id = UUID()
+        let title: String, run: () -> Void
+        public init(_ title: String, run: @escaping () -> Void) { self.title = title; self.run = run }
+    }
+    private let message: String, symbol: String, actions: [Action]
+    private let dismiss: () -> Void
+    public init(_ message: String, symbol: String = "checkmark.circle.fill", actions: [Action] = [], dismiss: @escaping () -> Void) {
+        self.message = message; self.symbol = symbol; self.actions = actions; self.dismiss = dismiss
+    }
+    public var body: some View {
+        HStack(spacing: Space.md) {
+            Image(systemName: symbol).font(TypeStyle.headline).foregroundStyle(Palette.success).accessibilityHidden(true)
+            Text(message).font(TypeStyle.label).foregroundStyle(Palette.ink).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: Space.md)
+            ForEach(actions) { action in TextAction(action.title, action: action.run) }
+            Button(action: dismiss) { Image(systemName: "xmark").font(TypeStyle.captionEmphasis).foregroundStyle(Palette.muted).contentShape(Rectangle()) }
+                .buttonStyle(.plain).help("Close").accessibilityLabel("Close message")
+        }
+        .padding(.horizontal, Space.lg).padding(.vertical, Space.md)
+        .card(radius: Layout.controlRadius, fill: Palette.elevated, elevation: 1.2)
+        .frame(maxWidth: Layout.noticeMaxWidth)
     }
 }
 

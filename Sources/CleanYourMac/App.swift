@@ -29,6 +29,24 @@ import SwiftUI
                     Button("Deselect All") { store.deselectAll() }
                         .keyboardShortcut("a", modifiers: [.command, .shift])
                         .disabled(store.selectedIDs.isEmpty)
+                    Divider()
+                    // The shortcut opens the review. It never removes an item directly.
+                    Button((store.availableActions.first?.label ?? "Review Selection") + "…") {
+                        if let action = store.availableActions.first { store.reviewSelection(action) }
+                    }
+                    .keyboardShortcut(.delete, modifiers: .command)
+                    .disabled(store.availableActions.isEmpty || store.selectedIDs.isEmpty || store.isApplying || store.isScanning)
+                    Button("Quick Look") { store.quickLook(store.quickLookPath) }
+                        .keyboardShortcut("y")
+                        .disabled(store.quickLookPath == nil)
+                }
+                CommandMenu("Go") {
+                    Button("Back") { store.goBack() }
+                        .keyboardShortcut("[")
+                        .disabled(!store.canGoBack)
+                    Button("Enclosing Folder") { store.browseBack() }
+                        .keyboardShortcut(.upArrow)
+                        .disabled(!store.canBrowseBack)
                 }
                 CommandGroup(after: .toolbar) {
                     Button("Scan Current Tool") { store.scan() }.keyboardShortcut("r")

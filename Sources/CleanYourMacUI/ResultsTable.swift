@@ -48,12 +48,18 @@ struct ResultsTable: NSViewRepresentable {
             coordinator.snapshot = snapshot
             coordinator.table?.reloadData()
         }
+        // After Back in Storage Explorer, bring the folder you came from into view.
+        if let request = store.scrollRequest, request.token != coordinator.scrollToken {
+            coordinator.scrollToken = request.token
+            DispatchQueue.main.async { [weak table = coordinator.table] in table?.scrollRowToVisible(request.index) }
+        }
     }
 
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var store: AppStore
         var symbol: String
         var snapshot = ""
+        var scrollToken = 0
         weak var table: NSTableView?
         init(store: AppStore, symbol: String) { self.store = store; self.symbol = symbol }
 
@@ -75,6 +81,10 @@ struct ResultsTable: NSViewRepresentable {
         func handle(_ event: NSEvent) -> Bool {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             switch event.keyCode {
+            case 125 where flags.contains(.command) && flags.isDisjoint(with: [.option, .control, .shift]):
+                // ⌘↓ opens the folder, as in Finder. ⌘↑ is the Go menu's Enclosing Folder.
+                store.openCursorFolder()
+                return true
             case 125, 126:
                 guard flags.isDisjoint(with: [.command, .option, .control]) else { return false }
                 let delta = event.keyCode == 125 ? 1 : -1
@@ -148,13 +158,14 @@ private struct ResultCell: View {
                 active: store.inspectedID == row.id,
                 eligible: row.eligible && !store.isApplying,
                 disabledReason: store.notSelectable(row),
+                accessories: accessories(row),
                 checked: Binding(get: { store.selectedIDs.contains(row.id) }, set: { store.select(row.id, checked: $0) })
             ) { store.click(row, at: index, Self.click); focus() }
             // In Storage Explorer a folder opens with a double-click, as in Finder.
-            .simultaneousGesture(TapGesture(count: 2).onEnded { if let folder = openableFolder(row) { store.browse(folder) } })
+            .simultaneousGesture(TapGesture(count: 2).onEnded { if let folder = openableFolder(row) { store.browse(folder, from: row.id) } })
             .contextMenu {
                 if let folder = openableFolder(row) {
-                    Button("Open Folder") { store.browse(folder) }
+                    Button("Open Folder") { store.browse(folder, from: row.id) }
                     Divider()
                 }
                 if row.eligible {
@@ -165,6 +176,10 @@ private struct ResultCell: View {
                 if !store.selectedIDs.isEmpty { Button("Deselect All") { store.deselectAll() } }
                 Divider()
                 Button("Reveal in Finder") { store.reveal(id: row.id, path: row.path) }
+                if let path = row.path, row.pid == nil {
+                    if isFolder(path) { Button("Open in Finder") { store.showInFinder(path) } }
+                    Button("Quick Look") { store.quickLook(path) }
+                }
                 Button("Copy Path") { copy(row.path ?? row.subtitle) }
                 if let pid = row.pid {
                     Button("Copy PID") { copy(String(pid)) }
@@ -186,8 +201,25 @@ private struct ResultCell: View {
     /// The row's path when it is a folder Storage Explorer can open.
     private func openableFolder(_ row: CleanYourMacCore.ResultRow) -> String? {
         guard row.moduleID == "storage", !store.isScanning, let path = row.path else { return nil }
+        return isFolder(path) ? path : nil
+    }
+    private func isFolder(_ path: String) -> Bool {
         var directory: ObjCBool = false
-        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue ? path : nil
+        return FileManager.default.fileExists(atPath: path, isDirectory: &directory) && directory.boolValue
+    }
+    /// The row's own buttons. A Storage Explorer folder opens in the app. An item that the
+    /// app cannot remove opens in Finder (a folder) or shows there (a file), to examine by hand.
+    private func accessories(_ row: CleanYourMacCore.ResultRow) -> [RowAccessory] {
+        guard let path = row.path, row.pid == nil, row.moduleID == "storage" || !row.eligible else { return [] }
+        let folder = isFolder(path)
+        var buttons: [RowAccessory] = []
+        if !row.eligible {
+            buttons.append(RowAccessory("folder", label: folder ? "Open in Finder" : "Show in Finder") { store.showInFinder(path) })
+        }
+        if row.moduleID == "storage", folder {
+            buttons.append(RowAccessory("chevron.right", label: "Open folder", disabled: store.isScanning) { store.browse(path, from: row.id) })
+        }
+        return buttons
     }
     private func copy(_ value: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(value, forType: .string) }
     /// The modifier held during the click that is being handled.

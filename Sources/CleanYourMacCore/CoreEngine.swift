@@ -101,6 +101,16 @@ public final class CoreEngine: @unchecked Sendable {
     public func removeResults(_ ids: [String]) async {
         _ = try? await detached { try self.call("removeResults", ["ids": ids], as: Int.self) }
     }
+    /// Keeps a copy of a module's rows under `key`, to show again without a new scan.
+    public func stashResults(module: String, key: String) {
+        _ = try? call("stashResults", ["module": module, "key": key], as: Int.self)
+    }
+    /// Replaces a module's rows with the listing kept under `key`. False when there is none.
+    public func unstashResults(module: String, key: String) -> Bool {
+        (try? value("unstashResults", ["module": module, "key": key], as: Bool.self)) ?? false
+    }
+    /// Forgets every kept listing, because files changed and the kept sizes can be wrong.
+    public func clearStash() { _ = try? call("clearStash", Empty(), as: Empty.self) }
     public func loadResults(_ findings: [Finding]) async {
         _ = try? await detached { try self.call("loadResults", ["findings": findings], as: Int.self) }
     }

@@ -14,6 +14,7 @@ public enum Layout {
     public static let sidebarRow: CGFloat = 36, sidebarTile: CGFloat = 26, controlHeight: CGFloat = 34
     public static let chipHeight: CGFloat = 30, toolIcon: CGFloat = 44, calloutMaxHeight: CGFloat = 180
     public static let menuMinWidth: CGFloat = 240, menuMaxWidth: CGFloat = 360, searchMinWidth: CGFloat = 180, searchMaxWidth: CGFloat = 340
+    public static let noticeMaxWidth: CGFloat = 560, noticeInset: CGFloat = 96
     public static let scanOrb: CGFloat = 200, scanOrbCompact: CGFloat = 64, diskBar: CGFloat = 24
 }
 /// Soft Studio type: SF Pro Rounded for titles, labels and figures, which carry the app's
@@ -397,13 +398,30 @@ public struct StatusBadge: View {
 
 public struct EmptyState: View {
     private let title: String, message: String, symbol: String
-    public init(_ title: String, message: String, symbol: String = "tray") { self.title = title; self.message = message; self.symbol = symbol }
+    private let action: (title: String, run: () -> Void)?
+    /// `action` is the next step, such as Scan or Clear filters.
+    public init(_ title: String, message: String, symbol: String = "tray", action: (title: String, run: () -> Void)? = nil) {
+        self.title = title; self.message = message; self.symbol = symbol; self.action = action
+    }
     public var body: some View {
         VStack(spacing: Space.lg) {
-            Image(systemName: symbol).font(TypeStyle.metric).foregroundStyle(Palette.muted)
-            Text(title).font(TypeStyle.sectionTitle)
-            Text(message).font(TypeStyle.secondary).foregroundStyle(Palette.muted).multilineTextAlignment(.center)
-        }.padding(Space.xxl).frame(maxWidth: .infinity, maxHeight: .infinity).accessibilityElement(children: .combine)
+            VStack(spacing: Space.lg) {
+                Image(systemName: symbol).font(TypeStyle.metric).foregroundStyle(Palette.muted)
+                Text(title).font(TypeStyle.sectionTitle)
+                Text(message).font(TypeStyle.secondary).foregroundStyle(Palette.muted).multilineTextAlignment(.center)
+            }.accessibilityElement(children: .combine)
+            if let action { ActionButton(action.title, kind: .primary, action: action.run) }
+        }.padding(Space.xxl).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// A small button at the end of a result row, such as Open folder or Show in Finder.
+public struct RowAccessory: Identifiable {
+    public let symbol: String, label: String, disabled: Bool
+    let action: () -> Void
+    public var id: String { label }
+    public init(_ symbol: String, label: String, disabled: Bool = false, action: @escaping () -> Void) {
+        self.symbol = symbol; self.label = label; self.disabled = disabled; self.action = action
     }
 }
 
@@ -412,13 +430,15 @@ public struct FindingRow: View {
     private let tone: IconTone?, badgeTone: Color?
     private let active: Bool, eligible: Bool
     private let disabledReason: String?
+    private let accessories: [RowAccessory]
     @Binding private var checked: Bool
     private let inspect: () -> Void
     /// `disabledReason` explains on hover why the checkbox cannot be ticked.
     /// `tone` colors a symbol icon with its tool's color; `badgeTone` gives the badge a meaning color.
-    public init(title: String, subtitle: String, value: String, badge: String, icon: RowIcon, tone: IconTone? = nil, badgeTone: Color? = nil, active: Bool, eligible: Bool, disabledReason: String? = nil, checked: Binding<Bool>, inspect: @escaping () -> Void) {
+    /// `accessories` are the row's own buttons, shown after its size.
+    public init(title: String, subtitle: String, value: String, badge: String, icon: RowIcon, tone: IconTone? = nil, badgeTone: Color? = nil, active: Bool, eligible: Bool, disabledReason: String? = nil, accessories: [RowAccessory] = [], checked: Binding<Bool>, inspect: @escaping () -> Void) {
         self.title = title; self.subtitle = subtitle; self.value = value; self.badge = badge; self.icon = icon
-        self.tone = tone; self.badgeTone = badgeTone
+        self.tone = tone; self.badgeTone = badgeTone; self.accessories = accessories
         self.active = active; self.eligible = eligible; self.disabledReason = disabledReason; _checked = checked; self.inspect = inspect
     }
     public init(title: String, subtitle: String, value: String, badge: String, symbol: String, active: Bool, eligible: Bool, checked: Binding<Bool>, inspect: @escaping () -> Void) {
@@ -442,6 +462,9 @@ public struct FindingRow: View {
                     }
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel("Inspect \(title), \(value), \(badge)")
+            ForEach(accessories) { accessory in
+                IconButton(accessory.symbol, label: accessory.label, disabled: accessory.disabled, action: accessory.action)
+            }
         }
         .padding(.horizontal, Space.md).padding(.vertical, Space.xs).frame(minHeight: Layout.rowMinimum)
         .background(active ? Palette.selection : .clear, in: RoundedRectangle(cornerRadius: Layout.rowRadius, style: .continuous))
@@ -595,6 +618,11 @@ public struct ComponentGallery: View {
                             ChoiceChip("Modified", selection: .constant("Any time"), neutral: "Any time", options: [ChoiceOption("Any time", "Any time")])
                             PillSegments(selection: $place, options: ["Whole Mac", "Chosen folders"].map { ChoiceOption($0, $0) })
                         }
+                        HStack(spacing: Space.sm) {
+                            IconButton("chevron.left", label: "Back to Projects") {}
+                            IconButton("chevron.left", label: "Back", disabled: true, reason: "This is the top folder.") {}
+                            Breadcrumbs(["Home", "Projects", "dashboard"]) { _ in }
+                        }
                         HStack(spacing: Space.md) {
                             Toggle("Selected", isOn: $checked).labelsHidden().toggleStyle(SoftCheckboxStyle())
                             Toggle("Unselected", isOn: .constant(false)).labelsHidden().toggleStyle(SoftCheckboxStyle())
@@ -608,7 +636,7 @@ public struct ComponentGallery: View {
                         BrandMark().padding(.bottom, Space.sm)
                         SidebarItem("Overview", symbol: "square.grid.2x2", selected: true, tone: .gray) {}
                         SidebarHeading("Developer")
-                        SidebarItem("Dependencies", symbol: "shippingbox", selected: false, tone: .brown) {}
+                        SidebarItem("Dependencies", symbol: "shippingbox", selected: false, tone: .brown, detail: "128") {}
                         SidebarItem("Build Artifacts", symbol: "hammer", selected: false, tone: .indigo) {}
                         HStack(spacing: Space.xs) {
                             ForEach(IconTone.allCases, id: \.self) { tone in ToolIcon("circle.fill", tone: tone, size: .small) }
@@ -648,7 +676,7 @@ public struct ComponentGallery: View {
                         FindingRow(title: "frontend", subtitle: "~/Projects/frontend/node_modules", value: "1.8 GB", badge: "Rebuild required", icon: .brand("pnpm"), badgeTone: Palette.success, active: false, eligible: true, checked: $checked) {}
                         FindingRow(title: "Caches", subtitle: "~/Library/Caches/com.example.app", value: "640 MB", badge: "Review", icon: .symbol("archivebox"), tone: .yellow, badgeTone: Palette.warning, active: false, eligible: true, checked: $checked) {}
                         FindingRow(title: "node", subtitle: "~/Projects/frontend", value: "53% CPU · 240 MB", badge: "Permanent", icon: .symbol("cpu"), tone: .red, badgeTone: Palette.destructive, active: true, eligible: true, checked: $checked) {}
-                        FindingRow(title: "Main worktree", subtitle: "~/Projects/frontend", value: "2.1 GB", badge: "Protected", icon: .brand("git"), active: false, eligible: false, checked: .constant(false)) {}
+                        FindingRow(title: "Main worktree", subtitle: "~/Projects/frontend", value: "2.1 GB", badge: "Protected", icon: .brand("git"), active: false, eligible: false, accessories: [RowAccessory("folder", label: "Open in Finder") {}], checked: .constant(false)) {}
                     }
                 }
                 Panel {
@@ -659,7 +687,8 @@ public struct ComponentGallery: View {
                     }
                 }
                 Panel { VStack(alignment: .leading, spacing: Space.lg) { KeyValueRow("State", "Incomplete scan · access denied"); KeyValueRow("Next action", "Choose a readable folder or grant access in System Settings.") } }
-                EmptyState("No results", message: "Choose roots, then scan. A partial scan does not prove there is no clutter.")
+                NoticeBar("Moved 12 items to the Trash · 3.2 GB", actions: [.init("Undo") {}, .init("Show in Activity") {}]) {}
+                EmptyState("Not scanned yet", message: "Scan this tool to list its items.", action: (title: "Scan", run: {}))
             }.padding(Space.xl)
         }.background(Palette.canvas)
     }

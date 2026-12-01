@@ -11,9 +11,27 @@ public struct ReviewDraft: Identifiable {
     public let kind: ActionKind
     public let selection: SelectionSummary
     /// Protected items among `ids` the user confirmed removing.
-    public var acknowledged: [String] = []
+    public var acknowledged: [String]
     /// Proceed even though running tools or apps use some items.
-    public var force = false
+    public var force: Bool
+    /// The items the review lists, largest first.
+    public let items: [Finding]
+    /// Items the user unticked in the review. The action leaves them as they are.
+    public var excluded = Set<String>()
+    /// Size on disk of the items that are still ticked; nested folders count once.
+    public var bytes: UInt64
+    public init(ids: [String], kind: ActionKind, selection: SelectionSummary, acknowledged: [String] = [], force: Bool = false) {
+        self.ids = ids; self.kind = kind; self.selection = selection; self.acknowledged = acknowledged; self.force = force
+        bytes = selection.bytes
+        func size(_ finding: Finding) -> UInt64 { finding.allocatedBytes ?? finding.bytes ?? 0 }
+        items = selection.preview.sorted { size($0) != size($1) ? size($0) > size($1) : $0.title < $1.title }
+    }
+    /// The IDs the action applies to: every reviewed item except the unticked ones.
+    public var includedIDs: [String] { excluded.isEmpty ? ids : ids.filter { !excluded.contains($0) } }
+    /// How many items are still ticked.
+    public var count: Int { selection.count - excluded.count }
+    /// Items the action applies to but the review does not list one by one.
+    public var unlisted: Int { max(0, selection.count - items.count) }
 }
 /// Items an action skipped because something is using them, offered to force.
 public struct InUseDraft: Identifiable {
@@ -23,6 +41,37 @@ public struct InUseDraft: Identifiable {
     public let acknowledged: [String]
     public let message: String
 }
+/// A short message after an action, with an optional Undo.
+public struct Notice: Identifiable {
+    public let id = UUID()
+    public let message: String
+    /// The label of the undo button, such as "Undo" or "Unprotect".
+    public var undoTitle: String?
+    var undo: (@MainActor () async -> Void)?
+    /// Whether the message offers to open the Activity page.
+    public var showsActivity = false
+}
+/// The results of one action on the Activity page: the rows that ran together.
+public struct ActivityGroup: Identifiable {
+    public let rows: [ActionResult]
+    public var id: UUID { rows[0].id }
+    public var action: ActionKind { rows[0].action }
+    public var date: Date { rows[0].date }
+    /// Groups rows, newest first, that have the same action and follow each other closely.
+    public static func grouped(_ rows: [ActionResult]) -> [ActivityGroup] {
+        var groups: [[ActionResult]] = []
+        for row in rows {
+            if let last = groups.last?.last, last.action == row.action, abs(last.date.timeIntervalSince(row.date)) <= 5 {
+                groups[groups.count - 1].append(row)
+            } else {
+                groups.append([row])
+            }
+        }
+        return groups.map(ActivityGroup.init(rows:))
+    }
+}
+/// A row that the table scrolls to. A new token asks again for the same row.
+public struct ScrollRequest: Equatable, Sendable { public let token: Int, index: Int }
 public enum SortOrder: String, CaseIterable {
     case size = "Size", name = "Name", lastUsed = "Last used", cpu = "CPU"
     var core: ResultSort { switch self { case .size: .size; case .name: .name; case .lastUsed: .lastUsed; case .cpu: .cpu } }
@@ -91,13 +140,27 @@ public struct DiskSpace: Equatable, Sendable {
 public final class AppStore {
     public static let pageSize = 200
     private static let maxPages = 60
+    /// How many items a review lists one by one, each with a checkbox.
+    public static let reviewListLimit = 500
 
     public let core: CoreEngine
     public let modules: [ModuleDescriptor]
     public var selectedModuleID: String? = "overview" {
         didSet {
             if selectedModuleID != oldValue {
-                selectedIDs = []; inspectedID = nil; search = ""; sizeFilter = .all; ageFilter = .all; usedFilter = .all; tierFilter = .all
+                // Each page keeps its selection, search, filters and sort while you look at another.
+                if let oldValue {
+                    pageStates[oldValue] = PageState(selectedIDs: selectedIDs, search: search, size: sizeFilter, age: ageFilter, used: usedFilter, tier: tierFilter, sort: sort, ascending: sortAscending)
+                }
+                let state = selectedModuleID.flatMap { pageStates[$0] }
+                selectedIDs = state?.selectedIDs ?? []; inspectedID = nil; search = state?.search ?? ""
+                sizeFilter = state?.size ?? .all; ageFilter = state?.age ?? .all; usedFilter = state?.used ?? .all; tierFilter = state?.tier ?? .all
+                sort = state?.sort ?? sortOptions[0]
+                sortAscending = state?.ascending ?? (sort == .name || sort == .lastUsed)
+                if !goingBack, let oldValue {
+                    pageHistory.append(oldValue)
+                    if pageHistory.count > 50 { pageHistory.removeFirst() }
+                }
                 if !isScanning && !demo {
                     progress = scanStatuses[selectedModuleID ?? "overview"] ?? "Ready · scan this tool"
                     warnings = moduleWarnings[selectedModuleID ?? "overview"] ?? []
@@ -148,6 +211,14 @@ public final class AppStore {
     /// Items the last action left alone because they are in use; the app offers to force them.
     public var inUse: InUseDraft?
     public var error: String?
+    /// The title of the alert that shows `error`.
+    public private(set) var errorTitle = "Attention needed"
+    private func fail(_ title: String, _ message: String) { errorTitle = title; error = message }
+    /// The message that floats over the page after an action.
+    public private(set) var notice: Notice?
+    @ObservationIgnored private var noticeTask: Task<Void, Never>?
+    /// The file that Quick Look shows.
+    public var quickLookURL: URL?
     public var showInspector = true
     public var menuBarEnabled = false { didSet { persist(); configureMonitor() } }
     /// The Comfy palette; colors resolve against it at draw time.
@@ -167,6 +238,34 @@ public final class AppStore {
     public var forceEligible = Set<String>()
     public var restoredIDs = Set<UUID>()
     public var storageNavigation: [String] = []
+    /// Pages opened before the current one, oldest first. Back returns to the last of them.
+    public private(set) var pageHistory: [String] = []
+    @ObservationIgnored private var goingBack = false
+    private struct PageState {
+        var selectedIDs: Set<String>, search: String
+        var size: SizeFilter, age: AgeFilter, used: AgeFilter, tier: TierFilter
+        var sort: SortOrder, ascending: Bool
+    }
+    @ObservationIgnored private var pageStates: [String: PageState] = [:]
+    /// Removes IDs from the selection of every page, after their items went away.
+    private func deselect(_ ids: Set<String>) {
+        selectedIDs.subtract(ids)
+        for page in pageStates.keys { pageStates[page]?.selectedIDs.subtract(ids) }
+    }
+    // Storage Explorer keeps the listing of each parent folder, so Back shows it at once.
+    /// The folders with a kept listing, each with the warnings of its scan. "" is the top.
+    @ObservationIgnored private var keptListings: [String: [String]] = [:]
+    /// The folder whose complete listing is on screen; nil during a scan or after a partial one.
+    @ObservationIgnored private var listedFolder: String?
+    /// The row ID of each opened folder, to highlight the folder when you go back.
+    @ObservationIgnored private var folderRowIDs: [String: String] = [:]
+    @ObservationIgnored private var revealID: String?
+    public private(set) var scrollRequest: ScrollRequest?
+    private var storageKey: String { storageNavigation.last ?? "" }
+    private func forgetListings() {
+        guard !keptListings.isEmpty else { return }
+        keptListings = [:]; core.clearStash()
+    }
 
     // Current query: totals and a page cache. Rows are fetched only for what is on screen.
     public private(set) var queryID: UInt64 = 0
@@ -230,6 +329,8 @@ public final class AppStore {
         ComfyTheme.current = theme
         configureMonitor()
         if demo { roots = ["/Users/demo/Projects"]; exclusions = []; disabledModules = []; loadDemo(rows: demoRows) }
+        // The page the app opens on has nothing before it.
+        pageHistory = []
     }
     /// With chosen folders, every tool is limited to them, including those that read fixed
     /// locations such as caches, toolchains and apps.
@@ -273,6 +374,41 @@ public final class AppStore {
         largest = info.largest; maxCPU = info.maxCpu; eligibleTotal = info.eligible
         pages = [:]; loadingPages = []
         if currentQuery.module == nil { overview = info.summary }
+        // After Back in Storage Explorer: highlight the folder you came from.
+        if let id = revealID, !isScanning, selectedModuleID == "storage" {
+            revealID = nil
+            if let index = await core.position(queryID: info.queryId, id: id), token == queryToken {
+                inspectedID = id; cursor = (queryID, index); anchor = (queryID, index)
+                scrollRequest = ScrollRequest(token: (scrollRequest?.token ?? 0) + 1, index: index)
+            }
+        }
+    }
+    /// The sort orders that mean something for the current tool.
+    public var sortOptions: [SortOrder] { selectedModuleID == "orphans" ? [.cpu, .name] : [.size, .name, .lastUsed] }
+    /// Whether a search or a filter can hide items.
+    public var hasFilters: Bool { !search.isEmpty || sizeFilter != .all || ageFilter != .all || usedFilter != .all || tierFilter != .all }
+    public func clearFilters() { search = ""; sizeFilter = .all; ageFilter = .all; usedFilter = .all; tierFilter = .all }
+    /// Whether the current tool was scanned since the app opened.
+    public var currentToolScanned: Bool {
+        guard let id = selectedModuleID else { return false }
+        return demo || scanStatuses[id] != nil || count(for: id) > 0
+    }
+
+    // MARK: Messages
+
+    public func show(_ notice: Notice) {
+        self.notice = notice
+        noticeTask?.cancel()
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            if !Task.isCancelled, self?.notice?.id == notice.id { self?.notice = nil }
+        }
+    }
+    public func dismissNotice() { noticeTask?.cancel(); notice = nil }
+    public func undoNotice() async {
+        guard let undo = notice?.undo else { return }
+        dismissNotice()
+        await undo()
     }
     public func refreshOverview() async {
         if let info = try? await core.query(ResultQuery(module: nil)) { overview = info.summary }
@@ -309,13 +445,14 @@ public final class AppStore {
     /// After the folders to scan or the exclusions change: forget results outside the new
     /// scope, with their selection, so nothing listed or recommended lies outside it.
     private func scopeChanged() {
+        forgetListings()
         guard !demo else { return }
         let context = ScanContext(roots: scanRoots, exclusions: exclusions, ignoredProcessNames: ignoredNames, limitToRoots: scanPlace == .folders)
         Task { [weak self] in
             guard let self else { return }
             let removed = Set(await self.core.retainInScope(context))
             guard !removed.isEmpty else { return }
-            self.selectedIDs.subtract(removed)
+            self.deselect(removed)
             if let id = self.inspectedID, removed.contains(id) { self.inspectedID = nil }
             self.resultsChanged()
             await self.refreshOverview()
@@ -327,7 +464,7 @@ public final class AppStore {
         guard !demo, !isScanning, !isApplying else { return }
         let removed = Set(await core.pruneMissing())
         if !removed.isEmpty {
-            selectedIDs.subtract(removed)
+            deselect(removed); forgetListings()
             if let id = inspectedID, removed.contains(id) { inspectedID = nil }
             resultsChanged()
         }
@@ -415,6 +552,8 @@ public final class AppStore {
         switch kind {
         case .plain:
             anchor = (queryID, index)
+            // A click that shows nothing looks broken; bring the closed inspector back.
+            showInspector = true
         case .toggle:
             if row.eligible, !isApplying { select(row.id, checked: !selectedIDs.contains(row.id)) }
             anchor = (queryID, index)
@@ -521,11 +660,15 @@ public final class AppStore {
         if isScanning { cancelScan() }
         scanTask?.cancel()
         // An overview scan rescans Storage Explorer's top level, so leave any opened folder.
-        if (selectedModuleID ?? "overview") == "overview" { storageNavigation = [] }
+        if (selectedModuleID ?? "overview") == "overview" { storageNavigation = []; forgetListings() }
         let id = UUID(), selected = selectedModuleID ?? "overview", context = self.context
         scanID = id; isScanning = true; progress = "Starting scan…"; warnings = []; scanHadWarnings = false; selectedIDs = []; inspectedID = nil
         // The overview scans every enabled module except those the user must run explicitly.
         let ids = selected == "overview" ? enabledModules.filter(\.inOverview).map(\.id) : [selected]
+        // New results replace the old ones, so a selection kept for these pages is gone.
+        for module in ids { pageStates[module]?.selectedIDs = [] }
+        let listing = ids.contains("storage") ? storageKey : nil
+        if listing != nil { listedFolder = nil }
         scanningModules = Array(Set(ids + [selected]))
         scanTotal = ids.count; scanFinished = 0; finishedModuleIDs = []
         let stream = core.scan(moduleIDs: ids, context: context, store: true)
@@ -550,9 +693,10 @@ public final class AppStore {
                 if self.scanID == id {
                     if selected == "overview" { self.lastScanAt = Date(); self.persist() }
                     self.finishScanStatus(self.scanHadWarnings ? "Partial scan · review warnings" : "Scan complete")
+                    if let listing, listing == self.storageKey { self.listedFolder = listing }
                 }
             } catch {
-                if self.scanID == id { self.finishScanStatus(error is CancellationError ? "Scan cancelled · partial results" : "Scan failed"); if !(error is CancellationError) { self.error = error.localizedDescription } }
+                if self.scanID == id { self.finishScanStatus(error is CancellationError ? "Scan cancelled · partial results" : "Scan failed"); if !(error is CancellationError) { self.fail("Scan failed", error.localizedDescription) } }
             }
         }
     }
@@ -566,13 +710,82 @@ public final class AppStore {
         Task { await refreshOverview() }
     }
     public func cancelScan() { scanTask?.cancel(); scanID = nil; finishScanStatus("Scan cancelled · partial results") }
-    public func browse(_ path: String) {
-        guard !demo, scanRoots.contains(where: { core.contains(path, in: $0) }), !exclusions.contains(where: { core.contains(path, in: $0) }) else { return }
+    /// Opens a folder of the Storage Explorer list. `row` is the ID of the folder's row.
+    public func browse(_ path: String, from row: String? = nil) {
+        guard !demo, !isApplying, scanRoots.contains(where: { core.contains(path, in: $0) }), !exclusions.contains(where: { core.contains(path, in: $0) }) else { return }
+        // Keep the complete listing of the folder you leave, for Back.
+        if listedFolder == storageKey {
+            core.stashResults(module: "storage", key: storageKey)
+            keptListings[storageKey] = moduleWarnings["storage"] ?? []
+        } else {
+            keptListings[storageKey] = nil
+        }
+        if storageNavigation.isEmpty { folderRowIDs = [:] }
+        folderRowIDs[path] = row
         storageNavigation.append(path); scan()
     }
-    public func browseBack() {
-        guard !storageNavigation.isEmpty else { return }
-        storageNavigation.removeLast(); scan()
+    public func browseBack() { browseTo(depth: storageNavigation.count - 1) }
+    /// Returns to a parent of the open folder. Depth 0 is the top of the scan, and depth 1 is
+    /// the first folder that was opened. A scan that is in progress stops.
+    public func browseTo(depth: Int) {
+        guard !isApplying, depth >= 0, depth < storageNavigation.count else { return }
+        revealID = folderRowIDs[storageNavigation[depth]]
+        storageNavigation = Array(storageNavigation.prefix(depth))
+        let key = storageKey
+        let kept = keptListings[key]
+        keptListings = keptListings.filter { $0.key.isEmpty || storageNavigation.contains($0.key) }
+        keptListings[key] = nil
+        guard let kept else { scan(); return }
+        // The kept listing of this folder is shown at once, without a new scan.
+        if isScanning { cancelScan() }
+        guard core.unstashResults(module: "storage", key: key) else { scan(); return }
+        listedFolder = key
+        let status = kept.isEmpty ? "Scan complete" : "Partial scan · review warnings"
+        scanStatuses["storage"] = status; moduleWarnings["storage"] = kept
+        progress = status; warnings = kept; selectedIDs = []; inspectedID = nil
+        resultsChanged()
+    }
+    /// Whether Storage Explorer shows a folder that was opened from its list.
+    public var canBrowseBack: Bool { selectedModuleID == "storage" && !storageNavigation.isEmpty && !isApplying }
+    /// The names from the top of the scan to the open folder, for the breadcrumbs.
+    public var storageCrumbs: [String] {
+        let top: String
+        if scanPlace == .wholeMac && !demo {
+            top = "Home"
+        } else if let first = storageNavigation.first, let root = roots.first(where: { core.contains(first, in: $0) }), roots.count > 1 {
+            top = (root as NSString).lastPathComponent
+        } else {
+            top = roots.count == 1 ? (roots[0] as NSString).lastPathComponent : "Chosen folders"
+        }
+        return [top] + storageNavigation.map { ($0 as NSString).lastPathComponent }
+    }
+    /// ⌘↓ in Storage Explorer: opens the folder of the row last clicked or moved to.
+    public func openCursorFolder() {
+        guard selectedModuleID == "storage", !isScanning, let index = cursorIndex, let row = row(at: index), let path = row.path, core.isDirectory(path) else { return }
+        browse(path, from: row.id)
+    }
+
+    // MARK: Back
+
+    private static let pageNames = ["overview": "Overview", "activity": "Activity", "gallery": "Component Gallery"]
+    private func pageName(_ id: String) -> String? {
+        Self.pageNames[id] ?? enabledModules.first { $0.id == id }?.name
+    }
+    /// The page Back returns to; pages of tools that were turned off are skipped.
+    private var previousPage: String? { pageHistory.last { pageName($0) != nil } }
+    public var canGoBack: Bool { canBrowseBack || previousPage != nil }
+    /// What Back does now, for its tooltip.
+    public var backLabel: String {
+        if canBrowseBack { return "Back to " + storageCrumbs.dropLast().last! }
+        if let page = previousPage, let name = pageName(page) { return "Back to " + name }
+        return "Back"
+    }
+    /// Goes to the parent folder in Storage Explorer, then to the page that was open before.
+    public func goBack() {
+        if canBrowseBack { browseBack(); return }
+        guard let page = previousPage, let index = pageHistory.lastIndex(of: page) else { return }
+        pageHistory.removeSubrange(index...)
+        goingBack = true; selectedModuleID = page; goingBack = false
     }
 
     // MARK: Actions
@@ -581,25 +794,66 @@ public final class AppStore {
         let ids = Array(selectedIDs)
         Task { [weak self] in
             guard let self else { return }
-            let summary = await self.core.selection(ids, preview: 200)
+            let summary = await self.core.selection(ids, preview: Self.reviewListLimit)
             self.review = ReviewDraft(ids: ids, kind: kind, selection: summary)
         }
     }
+    /// Ticks or unticks one listed item of the open review. An unticked item is left alone.
+    public func setReviewItem(_ id: String, included: Bool) {
+        guard var draft = review, !isApplying, draft.items.contains(where: { $0.id == id }) else { return }
+        if included { draft.excluded.remove(id) } else { draft.excluded.insert(id) }
+        review = draft; refreshReviewBytes()
+    }
+    /// Ticks or unticks every listed item of the open review.
+    public func setReviewItems(included: Bool) {
+        guard var draft = review, !isApplying else { return }
+        draft.excluded = included ? [] : Set(draft.items.map(\.id))
+        review = draft; refreshReviewBytes()
+    }
+    /// The core counts nested folders once, so it totals what is still ticked.
+    private func refreshReviewBytes() {
+        guard let draft = review else { return }
+        if draft.excluded.isEmpty { review?.bytes = draft.selection.bytes; return }
+        let ids = draft.includedIDs
+        Task { [weak self] in
+            guard let self else { return }
+            let bytes = ids.isEmpty ? 0 : await self.core.selection(ids, preview: 0).bytes
+            if self.review?.id == draft.id, self.review?.excluded == draft.excluded { self.review?.bytes = bytes }
+        }
+    }
     public func apply(_ draft: ReviewDraft) async {
-        guard !demo else { error = "Demo mode cannot modify files or processes."; return }
+        guard !demo else { fail("Demo mode", "Demo mode cannot modify files or processes."); return }
+        let ids = draft.includedIDs
+        guard !ids.isEmpty else { return }
         isApplying = true
         let results: [ActionResult]
-        do { results = try await core.executeSelection(draft.ids, kind: draft.kind, context: context, acknowledged: draft.acknowledged, force: draft.force) }
-        catch { self.error = error.localizedDescription; isApplying = false; return }
+        do { results = try await core.executeSelection(ids, kind: draft.kind, context: context, acknowledged: draft.acknowledged.filter { !draft.excluded.contains($0) }, force: draft.force) }
+        catch { fail("\(draft.kind.label) did not start", error.localizedDescription); isApplying = false; return }
+        // The user chose to keep the unticked items, so they do not stay selected.
+        selectedIDs.subtract(draft.excluded)
+        // Sizes in the kept Storage Explorer listings are wrong after files change.
+        forgetListings()
         for result in results {
             guard let id = result.findingID else { continue }
             if result.outcome == .requested && result.action == .terminate { forceEligible.insert(id) }
-            if result.outcome == .applied || result.outcome == .skipped { selectedIDs.remove(id); forceEligible.remove(id) }
+            if result.outcome == .applied || result.outcome == .skipped { deselect([id]); forceEligible.remove(id) }
         }
         mergeHistory(results + (await core.history()))
         isApplying = false; review = nil
         resultsChanged()
         await refreshOverview()
+        // Say what was done, with a way to undo what the Trash still holds.
+        let done = results.filter { $0.outcome == .applied || $0.outcome == .requested }
+        if !done.isEmpty {
+            let complete = done.count == results.count && draft.selection.count == results.count && draft.bytes > 0
+            let restorable = done.filter { $0.trashPath != nil && $0.trashIdentity != nil }
+            var notice = Notice(message: Self.doneMessage(draft.kind, done.count) + (complete ? " · " + Display.bytes(draft.bytes) : ""), showsActivity: true)
+            if !restorable.isEmpty {
+                notice.undoTitle = "Undo"
+                notice.undo = { [weak self] in await self?.restoreAll(restorable) }
+            }
+            show(notice)
+        }
         // The core attempts every item, so one failure never stops the rest. Items skipped only
         // because something uses them can be forced; other failures are final and listed.
         let busy = draft.force ? [] : results.filter { $0.outcome == .failed && $0.overridable == true }
@@ -617,8 +871,24 @@ public final class AppStore {
                     + (draft.kind == .trash ? "\n\nForcing it can disrupt the programs using it. Items moved to the Trash can be restored from Activity." : "")
             )
         } else if !failed.isEmpty {
-            error = results.count == 1 ? failed[0].message : [finished, failures].filter { !$0.isEmpty }.joined(separator: "\n\n")
-        } else if let warning = results.compactMap(\.journalWarning).first { error = warning }
+            if results.count == 1 { fail("\(draft.kind.label) failed", failed[0].message) }
+            else { fail("Some items were not changed", [finished, failures].filter { !$0.isEmpty }.joined(separator: "\n\n")) }
+        } else if let warning = results.compactMap(\.journalWarning).first { fail("The action is not in Activity", warning) }
+    }
+    /// "Moved 12 items to the Trash", for the message after an action.
+    private static func doneMessage(_ kind: ActionKind, _ count: Int) -> String {
+        let items = Display.items(count)
+        switch kind {
+        case .trash: return "Moved \(items) to the Trash"
+        case .emptyTrash: return "Removed \(items) from the Trash"
+        case .archive: return "Hibernated " + (count == 1 ? "1 project" : "\(count.formatted()) projects")
+        case .removeWorktree: return "Removed " + (count == 1 ? "1 worktree" : "\(count.formatted()) worktrees")
+        case .resetSimulator: return "Reset " + (count == 1 ? "1 simulator" : "\(count.formatted()) simulators")
+        case .deleteSimulator: return "Deleted " + (count == 1 ? "1 simulator" : "\(count.formatted()) simulators")
+        case .terminate: return "Asked " + (count == 1 ? "1 process" : "\(count.formatted()) processes") + " to quit"
+        case .forceQuit: return "Force quit " + (count == 1 ? "1 process" : "\(count.formatted()) processes")
+        case .runCommand: return "Cleanup done for \(items)"
+        }
     }
     /// "38 of 40 items done." for a batch where some items failed; empty otherwise.
     private static func batchSummary(_ results: [ActionResult], failed: Int) -> String {
@@ -642,7 +912,7 @@ public final class AppStore {
     public func loadHistory() async { mergeHistory(await core.history()) }
     public func clearHistory() async {
         do { try await core.clearHistory(); history = []; restoredIDs = [] }
-        catch { self.error = error.localizedDescription }
+        catch { fail("History was not cleared", error.localizedDescription) }
     }
     private func configureMonitor() {
         monitorTask?.cancel()
@@ -677,19 +947,68 @@ public final class AppStore {
         }
         resultsChanged()
     }
-    public func restore(_ result: ActionResult) async {
+    public func restore(_ result: ActionResult) async { await restoreAll([result]) }
+    /// Whether an Activity row can go back from the Trash to where it was.
+    public func canRestore(_ row: ActionResult) -> Bool {
+        guard let trash = row.trashPath, row.trashIdentity != nil, !restoredIDs.contains(row.id) else { return false }
+        return FileManager.default.fileExists(atPath: trash)
+    }
+    /// Puts items back from the Trash. Every item is tried; the ones that fail are listed.
+    public func restoreAll(_ rows: [ActionResult]) async {
         guard !demo, !isApplying else { return }
         isApplying = true
-        defer { isApplying = false }
-        do { try await core.restore(result); restoredIDs.insert(result.id) }
-        catch { self.error = error.localizedDescription }
+        var restored = 0, failures: [String] = []
+        for row in rows where canRestore(row) {
+            do { try await core.restore(row); restoredIDs.insert(row.id); restored += 1 }
+            catch { failures.append("\(row.title): \(error.localizedDescription)") }
+        }
+        isApplying = false
+        if restored > 0 {
+            forgetListings()
+            show(Notice(message: "Restored \(Display.items(restored)). Scan again to list " + (restored == 1 ? "it." : "them.")))
+            await refreshOverview()
+        }
+        if !failures.isEmpty { fail(failures.count == 1 ? "Restore failed" : "Some items were not restored", Self.listed(failures)) }
     }
     public func protect(path: String?, id: String) {
-        if let path, !exclusions.contains(path) { exclusions.append(path); persist(); selectedIDs.remove(id) }
+        guard let path, !exclusions.contains(path) else { return }
+        exclusions.append(path); persist(); deselect([id])
+        var notice = Notice(message: "“\((path as NSString).lastPathComponent)” is protected. The app does not offer it for removal.", undoTitle: "Unprotect")
+        notice.undo = { [weak self] in
+            self?.exclusions.removeAll { $0 == path }; self?.persist()
+            self?.show(Notice(message: "The protection is removed. Scan again to list the item."))
+        }
+        show(notice)
+    }
+    /// Opens a folder in Finder. Shows a file, an app or another package selected in its folder.
+    public func showInFinder(_ path: String) {
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &directory) else {
+            fail("Item not found", "Nothing is at \((path as NSString).abbreviatingWithTildeInPath) now. Scan again to update the list."); return
+        }
+        let url = URL(fileURLWithPath: path)
+        if directory.boolValue, !NSWorkspace.shared.isFilePackage(atPath: path) { NSWorkspace.shared.open(url) }
+        else { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+    /// Shows a file in Quick Look.
+    public func quickLook(_ path: String?) {
+        guard let path, FileManager.default.fileExists(atPath: path) else { return }
+        quickLookURL = URL(fileURLWithPath: path)
+    }
+    /// The path that Quick Look shows for the inspected item; processes have none.
+    public var quickLookPath: String? {
+        guard let finding = inspected else { return nil }
+        if case .process = finding.resource { return nil }
+        return finding.resource.path
     }
     public func ignore(processName: String, id: String) {
-        if !ignoredNames.contains(processName) { ignoredNames.append(processName); persist() }
-        selectedIDs.remove(id)
+        if !ignoredNames.contains(processName) {
+            ignoredNames.append(processName); persist()
+            var notice = Notice(message: "Processes with the name “\(processName)” are ignored.", undoTitle: "Undo")
+            notice.undo = { [weak self] in self?.ignoredNames.removeAll { $0 == processName }; self?.persist() }
+            show(notice)
+        }
+        deselect([id])
         Task { [weak self] in
             await self?.core.removeResults([id])
             self?.resultsChanged()

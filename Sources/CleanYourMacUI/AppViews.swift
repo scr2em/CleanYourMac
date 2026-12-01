@@ -1,6 +1,7 @@
 import AppKit
 import CleanYourMacCore
 import CleanYourMacDesignSystem
+import QuickLook
 import SwiftUI
 
 public struct WorkspaceView: View {
@@ -21,6 +22,15 @@ public struct WorkspaceView: View {
             content
                 .frame(minWidth: Layout.contentMin, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                 .background(Palette.canvas)
+                // What the last action did, above the footer's buttons.
+                .overlay(alignment: .bottom) {
+                    if let notice = store.notice {
+                        NoticeBar(notice.message, actions: noticeActions(notice)) { store.dismissNotice() }
+                            .padding(.horizontal, Space.xl).padding(.bottom, Layout.noticeInset)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(Motion.quick, value: store.notice?.id)
             .clipShape(RoundedRectangle(cornerRadius: Layout.sheetRadius, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: Layout.sheetRadius, style: .continuous).strokeBorder(Palette.border, lineWidth: Stroke.hairline))
             .softShadow(0.8)
@@ -35,14 +45,19 @@ public struct WorkspaceView: View {
         .background(Palette.sidebar)
         .id(store.theme)
         .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button { store.goBack() } label: { Label("Back", systemImage: "chevron.left") }
+                    .disabled(!store.canGoBack).help(store.backLabel)
+            }
             ToolbarItemGroup {
                 if store.demo { Text("Demo · actions disabled").font(TypeStyle.caption).foregroundStyle(Palette.muted) }
                 Button { store.showInspector.toggle() } label: { Label("Inspector", systemImage: "sidebar.right") }.help("Toggle inspector")
                 SettingsLink { Label("Settings", systemImage: "gearshape") }.help("Settings")
             }
         }
-        .sheet(item: $store.review) { draft in ReviewView(store: store, draft: draft) }
-        .alert("Attention needed", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
+        .sheet(item: $store.review) { draft in ReviewView(store: store, opened: draft) }
+        .quickLookPreview($store.quickLookURL)
+        .alert(store.errorTitle, isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button("OK") { store.error = nil }
         } message: { Text(store.error ?? "") }
         .alert("In use", isPresented: Binding(get: { store.inUse != nil && store.error == nil }, set: { if !$0 { store.inUse = nil } })) {
@@ -70,6 +85,14 @@ public struct WorkspaceView: View {
             set: { if !$0 { store.showInspector = false } }
         )
     }
+    private func noticeActions(_ notice: Notice) -> [NoticeBar.Action] {
+        var actions: [NoticeBar.Action] = []
+        if let title = notice.undoTitle { actions.append(.init(title) { Task { await store.undoNotice() } }) }
+        if notice.showsActivity, store.selectedModuleID != "activity" {
+            actions.append(.init("Show in Activity") { store.dismissNotice(); store.selectedModuleID = "activity" })
+        }
+        return actions
+    }
     @ViewBuilder private var content: some View {
         switch store.selectedModuleID {
         case "overview": OverviewView(store: store)
@@ -91,20 +114,22 @@ private struct SidebarView: View {
                     let modules = store.enabledModules.filter { $0.category == category }
                     if !modules.isEmpty {
                         SidebarHeading(category.rawValue)
-                        ForEach(modules, id: \.id) { module in item(module.name, symbol: module.symbol, id: module.id) }
+                        ForEach(modules, id: \.id) { module in
+                            let count = store.count(for: module.id)
+                            item(module.name, symbol: module.symbol, id: module.id, detail: count > 0 ? count.formatted(.number.notation(.compactName)) : nil)
+                        }
                     }
                 }
                 SidebarHeading("History")
                 item("Activity", symbol: "clock.arrow.circlepath", id: "activity")
-                item("Component Gallery", symbol: "paintpalette", id: "gallery")
             }
             .padding(.horizontal, Space.sm).padding(.bottom, Space.lg)
         }
         .background(Palette.sidebar)
         .navigationTitle("CleanYourMac")
     }
-    private func item(_ title: String, symbol: String, id: String, tone: IconTone? = nil) -> some View {
-        SidebarItem(title, symbol: symbol, selected: (store.selectedModuleID ?? "overview") == id, tone: tone ?? Display.tone(id)) { store.selectedModuleID = id }
+    private func item(_ title: String, symbol: String, id: String, tone: IconTone? = nil, detail: String? = nil) -> some View {
+        SidebarItem(title, symbol: symbol, selected: (store.selectedModuleID ?? "overview") == id, tone: tone ?? Display.tone(id), detail: detail) { store.selectedModuleID = id }
     }
 }
 
@@ -325,7 +350,7 @@ private struct AllToolsView: View {
                 if !modules.isEmpty {
                     Text(category.rawValue).font(TypeStyle.sectionTitle).foregroundStyle(Palette.muted)
                     ForEach(modules, id: \.id) { module in
-                        Button { store.selectedModuleID = module.id; store.search = "" } label: {
+                        Button { store.selectedModuleID = module.id } label: {
                             Panel {
                                 HStack(spacing: Space.lg) {
                                     ToolIcon(module.symbol, tone: Display.tone(module.id))
@@ -407,12 +432,18 @@ private struct FinderView: View {
                 }
                 HStack(spacing: Space.sm) {
                     ScopeChip(store: store)
-                    if store.selectedModuleID == "storage", !store.storageNavigation.isEmpty {
-                        Button { store.browseBack() } label: { ChipLabel(symbol: "chevron.left", value: "Parent folder") }
-                            .buttonStyle(.plain).disabled(store.isScanning, because: store.whileScanning)
-                    }
                     Spacer(minLength: Space.md)
                     SearchSummary(store: store)
+                }
+                // Where you are in Storage Explorer, and the way back. It also works during a
+                // scan: to go back stops the scan of the open folder.
+                if store.selectedModuleID == "storage" {
+                    HStack(spacing: Space.sm) {
+                        IconButton("chevron.left", label: store.canBrowseBack ? store.backLabel : "Back",
+                                   disabled: !store.canBrowseBack,
+                                   reason: store.reason(store.whileApplying, "This is the top folder. Double-click a folder to open it.")) { store.browseBack() }
+                        Breadcrumbs(store.storageCrumbs, disabled: store.isApplying) { store.browseTo(depth: $0) }
+                    }
                 }
                 HStack(spacing: Space.sm) {
                     SearchField("Search by name or path", text: $store.search).frame(minWidth: Layout.searchMinWidth, maxWidth: Layout.searchMaxWidth)
@@ -425,12 +456,12 @@ private struct FinderView: View {
                         ChoiceChip("Modified", selection: $store.ageFilter, neutral: .all, options: AgeFilter.allCases.map { ChoiceOption($0, $0.rawValue) })
                         ChoiceChip("Last used", selection: $store.usedFilter, neutral: .all, options: AgeFilter.allCases.map { ChoiceOption($0, $0.rawValue) })
                         if store.sizeFilter != .all || store.ageFilter != .all || store.usedFilter != .all || store.tierFilter != .all {
-                            Button("Clear") { store.sizeFilter = .all; store.ageFilter = .all; store.usedFilter = .all; store.tierFilter = .all }
+                            Button("Clear filters") { store.sizeFilter = .all; store.ageFilter = .all; store.usedFilter = .all; store.tierFilter = .all }
                                 .buttonStyle(.plain).font(TypeStyle.label).foregroundStyle(Palette.accentText)
                         }
                     }
                     Spacer(minLength: Space.sm)
-                    ChoiceChip("Sort", symbol: nil, selection: $store.sort, options: SortOrder.allCases.map { ChoiceOption($0, $0.rawValue) })
+                    ChoiceChip("Sort", symbol: nil, selection: $store.sort, options: store.sortOptions.map { ChoiceOption($0, $0.rawValue) })
                     Button { store.sortAscending.toggle() } label: {
                         Image(systemName: store.sortAscending ? "arrow.up" : "arrow.down").font(TypeStyle.label)
                             .foregroundStyle(Palette.accentSymbol).frame(width: Layout.chipHeight, height: Layout.chipHeight)
@@ -455,7 +486,7 @@ private struct FinderView: View {
             }.padding([.horizontal, .top], Space.xl).padding(.bottom, Space.md)
             VStack(spacing: 0) {
                 if store.resultTotal == 0 {
-                    EmptyState(store.isScanning ? "Looking for items…" : "Nothing here yet", message: store.isScanning ? "Results appear as the scan progresses." : "Scan this tool, or widen the folders and search. Warnings explain anything that couldn't be read.", symbol: store.currentModule?.symbol ?? "tray")
+                    emptyState
                 } else {
                     SelectionBar(store: store)
                     Divider().padding(.horizontal, Space.lg)
@@ -473,6 +504,22 @@ private struct FinderView: View {
             guard !Task.isCancelled else { return }
             await store.requery()
         }
+    }
+    /// Why the list is empty, and the next step: wait, clear the filters, or scan.
+    private var emptyState: EmptyState {
+        let symbol = store.currentModule?.symbol ?? "tray"
+        if store.isScanning {
+            return EmptyState("Looking for items…", message: "Results appear as the scan progresses.", symbol: symbol)
+        }
+        if store.hasFilters, store.count(for: store.selectedModuleID ?? "") > 0 {
+            return EmptyState("No item agrees with the search and filters", message: "This tool has items. Change the search, or clear the filters to see all of them.", symbol: "line.3.horizontal.decrease.circle",
+                              action: (title: "Clear search and filters", run: { store.clearFilters() }))
+        }
+        if store.currentToolScanned {
+            return EmptyState("Nothing found", message: "The last scan found no items for this tool in \(store.scanPlace == .wholeMac ? "your home folder" : "the chosen folders"). Scan warnings show what the scan could not read.", symbol: "checkmark.seal")
+        }
+        return EmptyState("Not scanned yet", message: "Scan this tool to list its items. A scan does not change or remove files.", symbol: symbol,
+                          action: store.isApplying ? nil : (title: "Scan", run: { store.scan() }))
     }
     private var sortDirectionLabel: String {
         switch store.sort {
@@ -497,7 +544,6 @@ private struct SearchSummary: View {
             parts.append(.init(Display.bytes(summary.reclaimableBytes), "to review", emphasized: summary.reclaimableBytes > 0))
         }
         if summary.blocked > 0 { parts.append(.init(summary.blocked.formatted(), "need inspection")) }
-        if !store.selectedIDs.isEmpty { parts.append(.init(store.selectedIDs.count.formatted(), "selected", emphasized: true)) }
         if !store.search.isEmpty { parts.append(.init("“\(store.search)”", "matching")) }
         return SummaryLine(parts)
     }
@@ -544,10 +590,6 @@ private struct SelectionBar: View {
             .disabled(store.eligibleTotal == 0 || store.isApplying, because: store.reason(store.whileApplying, store.eligibleTotal == 0 ? "Nothing listed here can be acted on." : nil))
             .help(store.selectionState == .all ? "Clear the selection" : "Select every item that can be acted on")
             .accessibilityLabel(title)
-            if !store.selectedIDs.isEmpty {
-                Text("\(store.selectedIDs.count.formatted()) selected").font(TypeStyle.caption).foregroundStyle(Palette.muted)
-                TextAction("Clear") { store.deselectAll() }.disabled(store.isApplying, because: store.whileApplying)
-            }
             Spacer()
             Text("⌘-click to add · ⇧-click for a range · ⌘A for all · Esc to clear")
                 .font(TypeStyle.caption).foregroundStyle(Palette.muted).lineLimit(1).truncationMode(.head)
@@ -581,7 +623,7 @@ private struct SelectionFooter: View {
             Spacer()
             if !store.selectedIDs.isEmpty { ActionButton("Clear", disabled: store.isApplying, reason: store.whileApplying) { store.selectedIDs.removeAll() } }
             ForEach(store.availableActions, id: \.self) { action in
-                ActionButton("Review " + action.label, kind: action == .trash ? .primary : .destructive, disabled: store.isApplying || store.isScanning, reason: store.reason(store.whileApplying, store.whileScanning)) { store.reviewSelection(action) }
+                ActionButton(action.label + "…", kind: action == .trash ? .primary : .destructive, disabled: store.isApplying || store.isScanning, reason: store.reason(store.whileApplying, store.whileScanning)) { store.reviewSelection(action) }
             }
         }
         .padding(.horizontal, Space.lg).padding(.vertical, Space.md)
@@ -597,7 +639,7 @@ private struct SelectionFooter: View {
     private var summary: String {
         if store.selection.includesProcesses { return "Process actions do not delete files or reclaim disk space." }
         if store.selectedIDs.isEmpty { return "Select items to review an action." }
-        return Display.bytes(store.selection.bytes) + " on disk · review consequences before applying"
+        return Display.bytes(store.selection.bytes) + " on disk · you review the items before the action starts"
     }
 }
 
@@ -619,7 +661,13 @@ private struct InspectorView: View {
                         }
                     }
                     Text(finding.reason).font(TypeStyle.secondary)
-                    if let blocked = finding.blockedReason { Label(blocked, systemImage: "lock").font(TypeStyle.secondary).foregroundStyle(Palette.warning) }
+                    if let blocked = finding.blockedReason {
+                        Label(blocked, systemImage: "lock").font(TypeStyle.secondary).foregroundStyle(Palette.warning)
+                        // The app cannot remove it, so give the way to examine it by hand.
+                        if let path = filePath(finding) {
+                            ActionButton(store.core.isDirectory(path) ? "Open in Finder" : "Show in Finder", kind: .primary) { store.showInFinder(path) }
+                        }
+                    }
                     if finding.blockedReason == nil, let loss = finding.acknowledgement, let kind = finding.acknowledgedActions?.first {
                         Panel {
                             VStack(alignment: .leading, spacing: Space.md) {
@@ -653,8 +701,9 @@ private struct InspectorView: View {
                     }
                     }
                     ActionButton("Reveal in Finder") { store.reveal(id: finding.id, path: finding.resource.path) }
+                    if let path = filePath(finding) { ActionButton("Quick Look") { store.quickLook(path) } }
                     if finding.moduleID == "storage", let path = finding.resource.path, store.core.isDirectory(path) {
-                        ActionButton("Inspect folder", kind: .primary, disabled: store.isScanning || store.demo, reason: store.reason(store.inDemo, store.whileScanning)) { store.browse(path) }
+                        ActionButton("Open folder", kind: .primary, disabled: store.isScanning || store.demo, reason: store.reason(store.inDemo, store.whileScanning)) { store.browse(path, from: finding.id) }
                     }
                     if case .process = finding.resource { ActionButton("Ignore process name") { store.ignore(processName: finding.title, id: finding.id) } }
                     else { ActionButton("Protect this path") { store.protect(path: finding.resource.path, id: finding.id) } }
@@ -662,75 +711,193 @@ private struct InspectorView: View {
             }
         }.background(Palette.canvas)
     }
+    /// The path of a file, folder or worktree; a process has none to open.
+    private func filePath(_ finding: Finding) -> String? {
+        if case .process = finding.resource { return nil }
+        return finding.resource.path
+    }
 }
 
 private struct ReviewView: View {
     @Bindable var store: AppStore
-    let draft: ReviewDraft
+    /// The review as it opened. The store holds the live copy, with the items you unticked.
+    let opened: ReviewDraft
+    private var draft: ReviewDraft { store.review ?? opened }
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.xl) {
-            PageHeader(draft.kind.label, subtitle: Display.items(draft.selection.count) + " selected for review · " + Display.bytes(draft.selection.bytes))
+        let draft = draft
+        VStack(alignment: .leading, spacing: Space.lg) {
+            PageHeader(draft.kind.label, subtitle: subtitle(draft))
             Panel { Label(draft.kind.consequence, systemImage: "exclamationmark.circle").font(TypeStyle.secondary).fixedSize(horizontal: false, vertical: true) }
+            HStack(spacing: Space.sm) {
+                Button { store.setReviewItems(included: !draft.excluded.isEmpty) } label: {
+                    HStack(spacing: Space.sm) {
+                        Image(systemName: allSymbol(draft)).font(TypeStyle.headline)
+                            .foregroundStyle(draft.excluded.count == draft.items.count ? Palette.muted : Palette.accentSymbol)
+                        Text(draft.excluded.isEmpty ? "Deselect all" : "Select all").font(TypeStyle.label)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(store.isApplying, because: store.whileApplying)
+                Spacer()
+                Text("Clear the checkbox of an item to keep it.").font(TypeStyle.caption).foregroundStyle(Palette.muted)
+            }
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: Space.lg) {
-                    ForEach(draft.selection.preview) { finding in
-                        VStack(alignment: .leading, spacing: Space.xs) {
-                            Text(finding.title).font(TypeStyle.sectionTitle)
-                            Text(finding.resource.path ?? finding.subtitle).font(TypeStyle.code).textSelection(.enabled)
-                            Text(finding.reason).font(TypeStyle.caption).foregroundStyle(Palette.muted)
-                        }
+                LazyVStack(alignment: .leading, spacing: Space.md) {
+                    ForEach(draft.items) { finding in
+                        ReviewRow(finding: finding, included: Binding(
+                            get: { !draft.excluded.contains(finding.id) },
+                            set: { store.setReviewItem(finding.id, included: $0) }
+                        ))
+                        .disabled(store.isApplying)
                         Divider()
                     }
-                    if draft.selection.count > draft.selection.preview.count {
-                        Text("and \((draft.selection.count - draft.selection.preview.count).formatted()) more").font(TypeStyle.caption).foregroundStyle(Palette.muted)
+                    if draft.unlisted > 0 {
+                        Text("and \(Display.items(draft.unlisted)) more. The action includes them. To keep one of them, cancel and deselect it in the list.")
+                            .font(TypeStyle.caption).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .padding(.trailing, Space.sm)
             }
             HStack {
                 if store.isApplying { ProgressView().controlSize(.small); Text("Applying reviewed actions…").font(TypeStyle.caption) }
                 Spacer()
                 ActionButton("Cancel", disabled: store.isApplying, reason: store.whileApplying) { store.review = nil }
-                ActionButton(draft.kind.label, kind: .destructive, disabled: store.isApplying || store.demo, reason: store.reason(store.inDemo, store.whileApplying)) { Task { await store.apply(draft) } }
+                ActionButton(draft.kind.label, kind: .destructive, disabled: store.isApplying || store.demo || draft.count == 0,
+                             reason: store.reason(store.inDemo, store.whileApplying, "Select one item or more.")) { Task { await store.apply(draft) } }
             }
         }.padding(Space.xl).frame(width: Layout.reviewWidth, height: Layout.reviewHeight).interactiveDismissDisabled(store.isApplying)
+    }
+    private func subtitle(_ draft: ReviewDraft) -> String {
+        let count = draft.excluded.isEmpty
+            ? Display.items(draft.count) + " selected for review"
+            : "\(draft.count.formatted()) of \(Display.items(draft.selection.count)) selected"
+        return count + " · " + Display.bytes(draft.bytes)
+    }
+    private func allSymbol(_ draft: ReviewDraft) -> String {
+        if draft.excluded.isEmpty { return "checkmark.square.fill" }
+        return draft.excluded.count == draft.items.count ? "square" : "minus.square.fill"
+    }
+}
+
+/// One item of a review, with the checkbox that keeps it in the action or leaves it out.
+private struct ReviewRow: View {
+    let finding: Finding
+    @Binding var included: Bool
+    var body: some View {
+        HStack(alignment: .top, spacing: Space.md) {
+            Toggle("Include \(finding.title)", isOn: $included).labelsHidden().toggleStyle(SoftCheckboxStyle())
+            VStack(alignment: .leading, spacing: Space.xs) {
+                Text(finding.title).font(TypeStyle.sectionTitle)
+                Text(finding.resource.path ?? finding.subtitle).font(TypeStyle.code).textSelection(.enabled)
+                Text(finding.reason).font(TypeStyle.caption).foregroundStyle(Palette.muted)
+            }
+            .opacity(included ? 1 : Opacity.disabled)
+            Spacer(minLength: Space.md)
+            if let bytes = finding.allocatedBytes ?? finding.bytes {
+                Text(Display.bytes(bytes)).font(TypeStyle.numeric).foregroundStyle(Palette.ink).opacity(included ? 1 : Opacity.disabled)
+            }
+        }
     }
 }
 
 private struct ActivityView: View {
     @Bindable var store: AppStore
+    @State private var query = ""
+    @State private var expanded = Set<UUID>()
+    @State private var confirmingClear = false
+    private var groups: [ActivityGroup] {
+        let needle = query.trimmingCharacters(in: .whitespaces)
+        guard !needle.isEmpty else { return ActivityGroup.grouped(store.history) }
+        return ActivityGroup.grouped(store.history.filter {
+            $0.title.localizedCaseInsensitiveContains(needle) || ($0.originalPath ?? "").localizedCaseInsensitiveContains(needle)
+                || $0.message.localizedCaseInsensitiveContains(needle) || $0.action.label.localizedCaseInsensitiveContains(needle)
+        })
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.xl) {
+        VStack(alignment: .leading, spacing: Space.lg) {
             HStack {
                 PageHeader("Activity", subtitle: "Local action outcomes. Process command arguments are not stored.")
-                if !store.history.isEmpty { ActionButton("Clear history", disabled: store.isApplying || store.demo, reason: store.reason(store.inDemo, store.whileApplying)) { Task { await store.clearHistory() } } }
+                if !store.history.isEmpty { ActionButton("Clear history…", disabled: store.isApplying || store.demo, reason: store.reason(store.inDemo, store.whileApplying)) { confirmingClear = true } }
             }
             if store.history.isEmpty { EmptyState("No actions yet", message: "Reviewed actions and their results appear here.", symbol: "clock") }
             else {
-                ScrollView {
-                    LazyVStack(spacing: Space.md) {
-                        ForEach(store.history) { row in
-                            Panel {
-                                VStack(alignment: .leading, spacing: Space.sm) {
-                                    HStack {
-                                        Text(row.title).font(TypeStyle.sectionTitle)
-                                        Spacer()
-                                        StatusBadge(row.outcome.rawValue.capitalized, warning: row.outcome == .failed)
-                                    }
-                                    Text(row.action.label + " · " + row.date.formatted()).font(TypeStyle.caption).foregroundStyle(Palette.muted)
-                                    Text(row.message).font(TypeStyle.secondary)
-                                    if let warning = row.journalWarning { Text(warning).font(TypeStyle.caption).foregroundStyle(Palette.warning) }
-                                    if let path = row.originalPath { Text(path).font(TypeStyle.code).textSelection(.enabled) }
-                                    if let trash = row.trashPath, row.trashIdentity != nil, FileManager.default.fileExists(atPath: trash), !store.restoredIDs.contains(row.id) {
-                                        ActionButton("Restore", disabled: store.demo || store.isApplying, reason: store.reason(store.inDemo, store.whileApplying)) { Task { await store.restore(row) } }
-                                    }
+                SearchField("Search by name, path or action", text: $query).frame(minWidth: Layout.searchMinWidth, maxWidth: Layout.searchMaxWidth)
+                let groups = groups
+                if groups.isEmpty {
+                    EmptyState("No action agrees with the search", message: "Change the search to see more of the history.", symbol: "magnifyingglass", action: (title: "Clear search", run: { query = "" }))
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: Space.md) {
+                            ForEach(groups) { group in
+                                Panel {
+                                    if group.rows.count == 1 { row(group.rows[0]) } else { batch(group) }
                                 }
                             }
                         }
                     }
                 }
             }
-        }.padding(Space.xl).task { if !store.demo { await store.loadHistory() } }
+        }
+        .padding(Space.xl).task { if !store.demo { await store.loadHistory() } }
+        .alert("Clear the history?", isPresented: $confirmingClear) {
+            Button("Clear History", role: .destructive) { Task { await store.clearHistory() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The list of actions is removed, and with it the Restore buttons. Items in the Trash stay there, and you can put them back in Finder.")
+        }
     }
+    /// One action on many items: its totals first, its items on request.
+    @ViewBuilder private func batch(_ group: ActivityGroup) -> some View {
+        let restorable = group.rows.filter { store.canRestore($0) }
+        let open = expanded.contains(group.id) || !query.trimmingCharacters(in: .whitespaces).isEmpty
+        VStack(alignment: .leading, spacing: Space.sm) {
+            HStack(spacing: Space.sm) {
+                Text("\(group.action.label) · \(Display.items(group.rows.count))").font(TypeStyle.sectionTitle)
+                Spacer()
+                ForEach(Outcome.shown, id: \.self) { outcome in
+                    let count = group.rows.filter { $0.outcome == outcome }.count
+                    if count > 0 { StatusBadge("\(count.formatted()) \(outcome.rawValue)", warning: outcome == .failed) }
+                }
+            }
+            Text(group.date.formatted()).font(TypeStyle.caption).foregroundStyle(Palette.muted)
+            HStack(spacing: Space.md) {
+                TextAction(open ? "Hide items" : "Show items") {
+                    if expanded.contains(group.id) { expanded.remove(group.id) } else { expanded.insert(group.id) }
+                }
+                Spacer()
+                if !restorable.isEmpty {
+                    ActionButton(restorable.count == group.rows.count ? "Restore all" : "Restore \(Display.items(restorable.count))",
+                                 disabled: store.demo || store.isApplying, reason: store.reason(store.inDemo, store.whileApplying)) { Task { await store.restoreAll(restorable) } }
+                }
+            }
+            if open {
+                ForEach(group.rows) { item in
+                    Divider()
+                    row(item, inBatch: true)
+                }
+            }
+        }
+    }
+    @ViewBuilder private func row(_ row: ActionResult, inBatch: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: Space.sm) {
+            HStack {
+                Text(row.title).font(TypeStyle.sectionTitle)
+                Spacer()
+                StatusBadge(row.outcome.rawValue.capitalized, warning: row.outcome == .failed)
+            }
+            if !inBatch { Text(row.action.label + " · " + row.date.formatted()).font(TypeStyle.caption).foregroundStyle(Palette.muted) }
+            Text(row.message).font(TypeStyle.secondary)
+            if let warning = row.journalWarning { Text(warning).font(TypeStyle.caption).foregroundStyle(Palette.warning) }
+            if let path = row.originalPath { Text(path).font(TypeStyle.code).textSelection(.enabled) }
+            if store.canRestore(row) {
+                ActionButton("Restore", disabled: store.demo || store.isApplying, reason: store.reason(store.inDemo, store.whileApplying)) { Task { await store.restore(row) } }
+            }
+        }
+    }
+}
+private extension Outcome {
+    /// The order of the outcome counts in a batch's header.
+    static let shown: [Outcome] = [.applied, .requested, .skipped, .failed]
 }
 
 public struct PreferencesView: View {

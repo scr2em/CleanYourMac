@@ -169,6 +169,174 @@ import Testing
     #expect(store.scanPlace == .wholeMac)
 }
 
+@MainActor @Test func backReturnsToThePageThatWasOpenBefore() async throws {
+    let defaults = try #require(UserDefaults(suiteName: "org.cleanyourmac.test." + UUID().uuidString))
+    let store = AppStore(demo: true, defaults: defaults, core: CoreEngine())
+    #expect(store.selectedModuleID == "node")
+    #expect(!store.canGoBack)
+    store.selectedModuleID = "overview"
+    store.selectedModuleID = "simulators"
+    #expect(store.canGoBack)
+    #expect(store.backLabel == "Back to Overview")
+    store.goBack()
+    #expect(store.selectedModuleID == "overview")
+    #expect(store.backLabel.hasPrefix("Back to "))
+    store.goBack()
+    #expect(store.selectedModuleID == "node")
+    #expect(!store.canGoBack)
+    // A tool that was turned off is not a page to return to.
+    store.selectedModuleID = "simulators"
+    store.selectedModuleID = "overview"
+    store.disabledModules = ["simulators"]
+    store.goBack()
+    #expect(store.selectedModuleID == "node")
+}
+
+@MainActor @Test func storageExplorerOpensFoldersAndGoesBack() async throws {
+    let fixture = try Fixture(); defer { fixture.clean() }
+    try fixture.write("outer/inner/deep.txt")
+    try fixture.write("outer/side.txt")
+    try fixture.write("top.txt")
+    let defaults = try #require(UserDefaults(suiteName: "org.cleanyourmac.test." + UUID().uuidString))
+    let store = AppStore(defaults: defaults, core: CoreEngine(journalPath: fixture.path + "/history.json"))
+    store.roots = [fixture.path]
+    store.scanPlace = .folders
+    store.selectedModuleID = "storage"
+    let top = (fixture.path as NSString).lastPathComponent
+    #expect(store.storageCrumbs == [top])
+    #expect(!store.canBrowseBack)
+
+    store.browse(fixture.path + "/outer")
+    try await waitForScan(store)
+    store.browse(fixture.path + "/outer/inner", from: "storage:" + fixture.path + "/outer/inner")
+    try await waitForScan(store)
+    #expect(store.storageCrumbs == [top, "outer", "inner"])
+    #expect(store.backLabel == "Back to outer")
+    await store.requery()
+    #expect(await store.rows(0..<store.resultTotal).map(\.title) == ["deep.txt"])
+
+    // Back goes to the parent folder before it goes to another page. The listing of the
+    // parent was kept, so it shows without a new scan, and the folder you left is highlighted.
+    store.goBack()
+    #expect(!store.isScanning)
+    #expect(store.progress == "Scan complete")
+    #expect(store.selectedModuleID == "storage")
+    #expect(store.storageNavigation == [fixture.path + "/outer"])
+    await store.requery()
+    #expect(Set(await store.rows(0..<store.resultTotal).map(\.title)) == ["inner", "side.txt"])
+    let inner = try #require(await store.rows(0..<store.resultTotal).first { $0.title == "inner" })
+    #expect(store.inspectedID == inner.id)
+    #expect(store.scrollRequest != nil)
+
+    store.browse(fixture.path + "/outer/inner")
+    try await waitForScan(store)
+    store.browseTo(depth: 0)
+    try await waitForScan(store)
+    #expect(store.storageNavigation.isEmpty)
+    #expect(!store.canBrowseBack)
+    await store.requery()
+    #expect(await store.rows(0..<store.resultTotal).map(\.title).contains("outer"))
+}
+
+@MainActor @Test func reviewLeavesOutTheItemsThatWereUnticked() async throws {
+    let defaults = try #require(UserDefaults(suiteName: "org.cleanyourmac.test." + UUID().uuidString))
+    let store = AppStore(demo: true, defaults: defaults, core: CoreEngine())
+    try await queryDemo(store)
+    store.selectedIDs = ["demo-node", "demo-node-2"]
+    store.reviewSelection(.trash)
+    for _ in 0..<200 where store.review == nil { try await Task.sleep(for: .milliseconds(10)) }
+    var draft = try #require(store.review)
+    // Largest first, whatever the order of the selection.
+    #expect(draft.items.map(\.id) == ["demo-node", "demo-node-2"])
+    #expect(draft.count == 2 && draft.unlisted == 0)
+    let all = draft.bytes
+
+    store.setReviewItem("demo-node", included: false)
+    for _ in 0..<200 where store.review?.bytes == all { try await Task.sleep(for: .milliseconds(10)) }
+    draft = try #require(store.review)
+    #expect(draft.includedIDs == ["demo-node-2"])
+    #expect(draft.count == 1)
+    #expect(draft.bytes == 864_000_000)
+    // The selection in the list does not change until the action runs.
+    #expect(store.selectedIDs == ["demo-node", "demo-node-2"])
+
+    store.setReviewItem("not-in-the-review", included: false)
+    #expect(store.review?.excluded == ["demo-node"])
+    store.setReviewItems(included: false)
+    #expect(store.review?.count == 0)
+    #expect(store.review?.includedIDs.isEmpty == true)
+    store.setReviewItems(included: true)
+    #expect(store.review?.includedIDs.count == 2)
+    #expect(store.review?.bytes == all)
+}
+
+@MainActor @Test func eachPageKeepsItsSelectionSearchFiltersAndSort() async throws {
+    let defaults = try #require(UserDefaults(suiteName: "org.cleanyourmac.test." + UUID().uuidString))
+    let store = AppStore(demo: true, defaults: defaults, core: CoreEngine())
+    try await queryDemo(store)
+    store.selectedIDs = ["demo-node"]
+    store.search = "dash"; store.sizeFilter = .large; store.sort = .name
+    #expect(store.hasFilters)
+
+    store.selectedModuleID = "orphans"
+    #expect(store.selectedIDs.isEmpty && store.search.isEmpty && store.sizeFilter == .all && !store.hasFilters)
+    // Processes have no size on disk; files have no CPU use.
+    #expect(store.sortOptions == [.cpu, .name])
+    #expect(store.sort == .cpu && !store.sortAscending)
+
+    store.selectedModuleID = "node"
+    #expect(store.selectedIDs == ["demo-node"])
+    #expect(store.search == "dash" && store.sizeFilter == .large)
+    #expect(store.sort == .name && store.sortAscending)
+    #expect(store.sortOptions == [.size, .name, .lastUsed])
+    store.clearFilters()
+    #expect(!store.hasFilters && store.selectedIDs == ["demo-node"])
+}
+
+@MainActor @Test func protectAndIgnoreSayWhatChangedAndCanBeUndone() async throws {
+    let fixture = try Fixture(); defer { fixture.clean() }
+    let kept = try fixture.write("keep/file.txt")
+    let defaults = try #require(UserDefaults(suiteName: "org.cleanyourmac.test." + UUID().uuidString))
+    let store = AppStore(defaults: defaults, core: CoreEngine(journalPath: fixture.path + "/history.json"))
+    store.roots = [fixture.path]
+    store.scanPlace = .folders
+    #expect(store.notice == nil)
+
+    store.selectedIDs = ["row"]
+    store.protect(path: kept, id: "row")
+    #expect(store.exclusions == [kept])
+    #expect(store.selectedIDs.isEmpty)
+    #expect(store.notice?.message.contains("file.txt") == true)
+    #expect(store.notice?.undoTitle == "Unprotect")
+    await store.undoNotice()
+    #expect(store.exclusions.isEmpty)
+    #expect(store.notice?.undoTitle == nil)
+
+    let names = store.ignoredNames
+    store.ignore(processName: "fixture-daemon", id: "row")
+    #expect(store.ignoredNames.contains("fixture-daemon"))
+    #expect(store.notice?.undoTitle == "Undo")
+    await store.undoNotice()
+    #expect(store.ignoredNames == names)
+    #expect(store.notice == nil)
+}
+
+@Test func activityGroupsTheRowsOfOneAction() throws {
+    func row(_ action: String, _ seconds: Double) throws -> ActionResult {
+        let json = #"{"id":"\#(UUID().uuidString)","date":\#(seconds),"title":"item","action":"\#(action)","outcome":"applied","message":"done"}"#
+        let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .secondsSince1970
+        return try decoder.decode(ActionResult.self, from: Data(json.utf8))
+    }
+    // Newest first, as Activity lists them: three items of one Trash action, a later
+    // Terminate, and an earlier Trash action.
+    let rows = [try row("terminate", 2_000), try row("trash", 1_009), try row("trash", 1_005), try row("trash", 1_001), try row("trash", 900)]
+    let groups = ActivityGroup.grouped(rows)
+    #expect(groups.map(\.rows.count) == [1, 3, 1])
+    #expect(groups.map(\.action) == [.terminate, .trash, .trash])
+    #expect(groups[1].id == rows[1].id)
+    #expect(ActivityGroup.grouped([]).isEmpty)
+}
+
 @Test func diskBreakdownSplitsUsedSpaceWithoutOvercounting() throws {
     let disk = DiskSpace(total: 1_000, available: 200, availableForImportantUsage: 250)
     #expect(disk.used == 800 && disk.purgeable == 50)

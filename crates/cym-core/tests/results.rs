@@ -627,3 +627,48 @@ fn returning_to_the_app_drops_results_deleted_elsewhere() {
     assert_eq!(engine.results.len(), 2);
     assert!(engine.prune_missing().is_empty());
 }
+
+#[test]
+fn stashed_listing_comes_back_without_a_scan() {
+    let store = ResultStore::default();
+    store.insert(synthetic(40));
+    let module = store.query(&Query::default()).page(0, 1)[0]
+        .module_id
+        .clone();
+    let of_module = Query {
+        module: Some(module.clone()),
+        ..Default::default()
+    };
+    let before: Vec<String> = store
+        .query(&of_module)
+        .page(0, 100)
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(store.stash(&module, "parent"), before.len());
+
+    // A scan of another folder replaces the module's rows.
+    let epoch_before = store.epoch(&module);
+    store.clear_modules(&[module.clone()]);
+    assert!(store.query(&of_module).is_empty());
+    assert!(!store.unstash(&module, "other"));
+    assert!(store.query(&of_module).is_empty());
+
+    assert!(store.unstash(&module, "parent"));
+    let after: Vec<String> = store
+        .query(&of_module)
+        .page(0, 100)
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(after, before);
+    // Late rows of the scan that was in progress are refused.
+    assert_eq!(store.epoch(&module), epoch_before + 2);
+    assert!(!store.insert_at(&module, epoch_before + 1, synthetic(1)));
+    // The listing was used; it is not kept a second time.
+    assert!(!store.unstash(&module, "parent"));
+
+    store.stash(&module, "parent");
+    store.clear_stash();
+    assert!(!store.unstash(&module, "parent"));
+}

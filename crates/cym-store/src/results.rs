@@ -218,8 +218,14 @@ pub struct ResultStore {
     summaries: Mutex<VecDeque<(SummaryKey, Derived)>>,
     /// Fully sorted rows per (module, order), so filtering never re-sorts.
     orders: Mutex<VecDeque<(OrderKey, Ordered)>>,
+    /// Listings set aside by `stash`, by module and key, to show again without a new scan.
+    stashed: Mutex<Stash>,
 }
+/// More stashed listings than this means that the app lost track of them; start again.
+const STASH_LIMIT: usize = 64;
 type Ordered = Arc<Vec<Arc<Finding>>>;
+/// Kept listings by (module, key).
+type Stash = HashMap<(String, String), Vec<Arc<Finding>>>;
 /// What a query reports besides its rows; it depends only on which rows match.
 #[derive(Clone)]
 struct Derived {
@@ -366,6 +372,52 @@ impl ResultStore {
             buckets.clear();
         }
         self.changed();
+    }
+    /// Keeps a copy of a module's rows under `key`. The module's rows stay as they are.
+    /// Returns the number of rows kept.
+    pub fn stash(&self, module: &str, key: &str) -> usize {
+        let rows = self
+            .buckets
+            .read()
+            .ok()
+            .and_then(|b| b.get(module).map(|b| b.rows.clone()))
+            .unwrap_or_default();
+        let count = rows.len();
+        if let Ok(mut stashed) = self.stashed.lock() {
+            if stashed.len() >= STASH_LIMIT {
+                stashed.clear();
+            }
+            stashed.insert((module.to_owned(), key.to_owned()), rows);
+        }
+        count
+    }
+    /// Replaces a module's rows with the listing stashed under `key`, and forgets that
+    /// listing. Rows of a scan of the module that is still in progress are dropped. Returns
+    /// false, and changes nothing, when no listing has that key.
+    pub fn unstash(&self, module: &str, key: &str) -> bool {
+        let Some(rows) = self
+            .stashed
+            .lock()
+            .ok()
+            .and_then(|mut s| s.remove(&(module.to_owned(), key.to_owned())))
+        else {
+            return false;
+        };
+        self.clear_modules(&[module.to_owned()]);
+        if let Ok(mut buckets) = self.buckets.write() {
+            let bucket = buckets.entry(module.to_owned()).or_default();
+            for f in rows {
+                bucket.insert(f);
+            }
+        }
+        self.changed();
+        true
+    }
+    /// Forgets every stashed listing: after files change, the kept sizes can be wrong.
+    pub fn clear_stash(&self) {
+        if let Ok(mut stashed) = self.stashed.lock() {
+            stashed.clear();
+        }
     }
     pub fn insert(&self, rows: Vec<Finding>) {
         if rows.is_empty() {

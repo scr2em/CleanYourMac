@@ -163,6 +163,20 @@ fn dispatch(engine: &Engine, method: &str, p: &Value) -> Result<Value> {
         )),
         "retainInScope" => value(engine.retain_in_scope(&param(p, "context")?)),
         "removeResults" => value(engine.results.remove(&param::<Vec<String>>(p, "ids")?)),
+        "stashResults" => value(
+            engine
+                .results
+                .stash(&param::<String>(p, "module")?, &param::<String>(p, "key")?),
+        ),
+        "unstashResults" => value(
+            engine
+                .results
+                .unstash(&param::<String>(p, "module")?, &param::<String>(p, "key")?),
+        ),
+        "clearStash" => {
+            engine.results.clear_stash();
+            Ok(Value::Null)
+        }
         "loadResults" => value(engine.load_examples(param(p, "findings")?)),
         "synthesize" => value(engine.load_examples(crate::results::synthetic(
             param::<usize>(p, "count")?.min(5_000_000),
