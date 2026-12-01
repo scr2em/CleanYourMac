@@ -1,6 +1,6 @@
 cask "cleanyourmac" do
-  version "0.1.0-preview.2"
-  sha256 "4e770431658c5aff3f3d318e516d9e34e7b0da874e094078fbd19dc378c56938"
+  version "0.1.0-preview.3"
+  sha256 "7b6ac86ab8f397f3f9dfe9bb0262d80241717a4878c1dc650ee85cd463201279"
 
   url "https://github.com/scr2em/CleanYourMac/releases/download/v#{version}/CleanYourMac-#{version}-universal.zip"
   name "CleanYourMac"
