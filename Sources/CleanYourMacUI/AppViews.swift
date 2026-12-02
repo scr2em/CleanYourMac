@@ -146,7 +146,7 @@ private struct OverviewView: View {
                     ScanHero(store: store, orb: orb)
                         .transition(.opacity)
                 } else {
-                    PageHeader("Your Mac, with room to work", subtitle: "Review the recommended fixes. Nothing is removed until you review it.")
+                    PageHeader("Your Mac, with room to work", subtitle: "Clean up in one step, or review each fix first. Items go to the Trash, and you can undo.")
                     ScanSummary(store: store, orb: orb)
                     DiskSpaceView(store: store)
                     WarningView(store: store)
@@ -246,7 +246,21 @@ private struct ScanSummary: View {
                     Text(placeDescription(store)).font(TypeStyle.caption).foregroundStyle(Palette.muted).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
-                if store.isScanning { ActionButton("Cancel") { store.cancelScan() } } else { ScanPlacePicker(store: store) }
+                if store.isScanning {
+                    ActionButton("Cancel") { store.cancelScan() }
+                } else {
+                    VStack(alignment: .trailing, spacing: Space.sm) {
+                        // The one step after a scan: clean up what is safe, or go and choose.
+                        if store.recommendedBytes > 0 {
+                            ActionButton("Clean up \(Display.bytes(store.recommendedBytes))", kind: .primary, disabled: store.isApplying, reason: store.whileApplying) { store.cleanUp() }
+                                .help("Moves the recommended items to the Trash. You can undo this.")
+                        } else if let largest = store.largestFoundModuleID {
+                            ActionButton("Choose what to remove", kind: .primary) { store.selectedModuleID = largest }
+                                .help("Nothing here is safe to remove without your choice. This opens the tool that found the most.")
+                        }
+                        ScanPlacePicker(store: store)
+                    }
+                }
             }
         }
     }
@@ -291,7 +305,7 @@ private struct RecommendationsView: View {
                     }
                     Spacer()
                     if store.recommendations.contains(where: { $0.action == .trash }) {
-                        ActionButton("Review all", kind: .primary, disabled: store.isApplying || store.isScanning, reason: store.reason(store.whileApplying, store.whileScanning)) { store.reviewAllRecommendations() }
+                        ActionButton("Review all", disabled: store.isApplying || store.isScanning, reason: store.reason(store.whileApplying, store.whileScanning)) { store.reviewAllRecommendations() }
                     }
                 }
                 ForEach(store.recommendations) { fix in RecommendationCard(store: store, fix: fix) }

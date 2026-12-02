@@ -484,6 +484,24 @@ public final class AppStore {
         selectedIDs = Set(recommendations.filter { $0.action == .trash }.flatMap(\.ids))
         if !selectedIDs.isEmpty { reviewSelection(.trash) }
     }
+    /// Moves every recommended Move to Trash item to the Trash in one step, with no review.
+    /// The message that follows has an Undo, and Activity can restore each item.
+    public func cleanUp() {
+        guard !isApplying, !isScanning else { return }
+        let ids = recommendations.filter { $0.action == .trash }.flatMap(\.ids)
+        guard !ids.isEmpty else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let summary = await self.core.selection(ids, preview: 0)
+            guard !self.isApplying, !self.isScanning else { return }
+            await self.apply(ReviewDraft(ids: ids, kind: .trash, selection: summary))
+        }
+    }
+    /// The tool that found the most, for when the scan has nothing safe to clean up.
+    public var largestFoundModuleID: String? {
+        let enabled = Set(enabledModules.map(\.id))
+        return overview.modules.filter { $0.count > 0 && enabled.contains($0.moduleId) }.max { $0.bytes < $1.bytes }?.moduleId
+    }
     /// The row at `index` if its page is cached. Call `prefetch` to load it.
     public func row(at index: Int) -> CleanYourMacCore.ResultRow? {
         let page = pages[index / Self.pageSize]
